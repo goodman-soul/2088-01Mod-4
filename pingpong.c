@@ -1,19 +1,44 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+typedef enum {
+    BLOCK_NONE = 0,
+    BLOCK_READ_TIMEOUT,
+    BLOCK_WRITE_NO_READER,
+    BLOCK_FD_CLOSED,
+    BLOCK_SIGNAL_TIMEOUT
+} block_type_t;
 
 static volatile sig_atomic_t parent_from_c1 = 0;
 static volatile sig_atomic_t parent_from_c2 = 0;
 static volatile sig_atomic_t child1_turn = 0;
 static volatile sig_atomic_t child2_turn = 0;
 static volatile sig_atomic_t stop_flag = 0;
+static volatile sig_atomic_t timeout_flag = 0;
+static volatile sig_atomic_t sigpipe_flag = 0;
+static volatile sig_atomic_t block_type = BLOCK_NONE;
+static volatile sig_atomic_t block_fd = -1;
+
+#define BLOCK_TIMEOUT_SEC 3
+
+static pid_t global_child1 = 0;
+static pid_t global_child2 = 0;
+static int global_max_value = 0;
+static int global_last_value = 0;
+static int global_expect_child = 1;
+static char current_context[128] = "main: 初始化";
+static const char *block_context = NULL;
 
 static void on_parent_from_c1(int signo) {
     (void)signo;
@@ -40,6 +65,31 @@ static void on_stop(int signo) {
     stop_flag = 1;
 }
 
+static void set_context(const char *ctx) {
+    if (ctx != NULL) {
+        strncpy(current_context, ctx, sizeof(current_context) - 1);
+        current_context[sizeof(current_context) - 1] = '\0';
+    }
+}
+
+static void on_alarm(int signo) {
+    (void)signo;
+    timeout_flag = 1;
+    stop_flag = 1;
+    if (block_type == BLOCK_NONE) {
+        block_type = BLOCK_SIGNAL_TIMEOUT;
+        block_context = current_context;
+    }
+}
+
+static void on_sigpipe(int signo) {
+    (void)signo;
+    sigpipe_flag = 1;
+    stop_flag = 1;
+    block_type = BLOCK_WRITE_NO_READER;
+    block_context = current_context;
+}
+
 static void install_handler(int signo, void (*handler)(int)) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -52,27 +102,163 @@ static void install_handler(int signo, void (*handler)(int)) {
     }
 }
 
-static void wait_for_flag(volatile sig_atomic_t *flag) {
-    while (!*flag && !stop_flag) {
+static void start_timeout(void) {
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    it.it_value.tv_sec = BLOCK_TIMEOUT_SEC;
+    it.it_value.tv_usec = 0;
+    if (setitimer(ITIMER_REAL, &it, NULL) == -1) {
+        perror("setitimer");
+    }
+}
+
+static void reset_timeout(void) {
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    if (setitimer(ITIMER_REAL, &it, NULL) == -1) {
+        perror("setitimer");
+    }
+    timeout_flag = 0;
+    start_timeout();
+}
+
+static void stop_timeout(void) {
+    struct itimerval it;
+    memset(&it, 0, sizeof(it));
+    if (setitimer(ITIMER_REAL, &it, NULL) == -1) {
+        perror("setitimer");
+    }
+}
+
+static void cleanup_children(void) {
+    stop_timeout();
+    if (global_child1 > 0) {
+        kill(global_child1, SIGTERM);
+    }
+    if (global_child2 > 0) {
+        kill(global_child2, SIGTERM);
+    }
+    if (global_child1 > 0) {
+        waitpid(global_child1, NULL, 0);
+    }
+    if (global_child2 > 0) {
+        waitpid(global_child2, NULL, 0);
+    }
+}
+
+static const char *block_type_name(block_type_t type) {
+    switch (type) {
+        case BLOCK_READ_TIMEOUT:    return "读端超时(无数据)";
+        case BLOCK_WRITE_NO_READER: return "写端无读者(SIGPIPE)";
+        case BLOCK_FD_CLOSED:       return "文件描述符提前关闭";
+        case BLOCK_SIGNAL_TIMEOUT:  return "信号等待超时";
+        default:                    return "未知堵塞";
+    }
+}
+
+static void print_reproduce_params(void) {
+    fprintf(stderr, "\n========== 堵塞检测报告 ==========\n");
+    fprintf(stderr, "堵塞类型: %s\n", block_type_name((block_type_t)block_type));
+    fprintf(stderr, "堵塞上下文: %s\n", block_context ? block_context : "未知");
+    if (block_fd >= 0) {
+        fprintf(stderr, "关联文件描述符: %d\n", (int)block_fd);
+    }
+    fprintf(stderr, "最后处理的值: %d\n", global_last_value);
+    fprintf(stderr, "期望子进程: %d\n", global_expect_child);
+    fprintf(stderr, "\n========== 可复现实验参数 ==========\n");
+    fprintf(stderr, "运行命令: echo %d | %s\n", global_max_value, "./pingpong");
+    fprintf(stderr, "复现条件说明:\n");
+    fprintf(stderr, "  1. 确保程序有权限创建子进程和管道\n");
+    fprintf(stderr, "  2. 最大常量设置为: %d\n", global_max_value);
+    fprintf(stderr, "  3. 触发堵塞时的值: %d\n", global_last_value);
+    fprintf(stderr, "  4. 超时阈值: %d 秒\n", BLOCK_TIMEOUT_SEC);
+    if (block_type == BLOCK_READ_TIMEOUT) {
+        fprintf(stderr, "  5. 堵塞场景: 读端等待超过 %d 秒无数据到达\n", BLOCK_TIMEOUT_SEC);
+    } else if (block_type == BLOCK_WRITE_NO_READER) {
+        fprintf(stderr, "  5. 堵塞场景: 写端写入时所有读端已关闭\n");
+    } else if (block_type == BLOCK_FD_CLOSED) {
+        fprintf(stderr, "  5. 堵塞场景: 管道文件描述符被提前关闭\n");
+    } else if (block_type == BLOCK_SIGNAL_TIMEOUT) {
+        fprintf(stderr, "  5. 堵塞场景: 等待子进程信号超过 %d 秒\n", BLOCK_TIMEOUT_SEC);
+    }
+    fprintf(stderr, "====================================\n");
+    fflush(stderr);
+}
+
+static void wait_for_flag(volatile sig_atomic_t *flag, const char *ctx) {
+    set_context(ctx);
+    while (!*flag && !stop_flag && !timeout_flag) {
         pause();
+    }
+    if (timeout_flag && block_type == BLOCK_NONE) {
+        block_type = BLOCK_SIGNAL_TIMEOUT;
+        block_context = ctx;
     }
 }
 
 static void write_int(int fd, int value) {
+    if (stop_flag) {
+        return;
+    }
+    set_context("write_int: 写入管道");
     ssize_t n = write(fd, &value, sizeof(value));
-    if (n != (ssize_t)sizeof(value)) {
+    if (n == -1) {
+        if (errno == EPIPE) {
+            block_type = BLOCK_WRITE_NO_READER;
+            block_fd = fd;
+            block_context = "write_int: 管道写端无读者";
+            stop_flag = 1;
+            return;
+        }
+        if (errno == EBADF) {
+            block_type = BLOCK_FD_CLOSED;
+            block_fd = fd;
+            block_context = "write_int: 文件描述符已关闭";
+            stop_flag = 1;
+            return;
+        }
         perror("write");
+        exit(EXIT_FAILURE);
+    }
+    if (n != (ssize_t)sizeof(value)) {
+        fprintf(stderr, "write_int: 写入字节不完整\n");
         exit(EXIT_FAILURE);
     }
 }
 
 static int read_int(int fd, int *value) {
-    ssize_t n = read(fd, value, sizeof(*value));
-    if (n == 0) {
+    if (stop_flag) {
         return 0;
     }
-    if (n != (ssize_t)sizeof(*value)) {
+    set_context("read_int: 读取管道");
+    ssize_t n = read(fd, value, sizeof(*value));
+    if (n == 0) {
+        block_type = BLOCK_FD_CLOSED;
+        block_fd = fd;
+        block_context = "read_int: 对端已关闭(EOF)";
+        stop_flag = 1;
+        return 0;
+    }
+    if (n == -1) {
+        if (errno == EBADF) {
+            block_type = BLOCK_FD_CLOSED;
+            block_fd = fd;
+            block_context = "read_int: 文件描述符已关闭";
+            stop_flag = 1;
+            return 0;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            block_type = BLOCK_READ_TIMEOUT;
+            block_fd = fd;
+            block_context = "read_int: 读超时";
+            stop_flag = 1;
+            return 0;
+        }
         perror("read");
+        exit(EXIT_FAILURE);
+    }
+    if (n != (ssize_t)sizeof(*value)) {
+        fprintf(stderr, "read_int: 读取字节不完整\n");
         exit(EXIT_FAILURE);
     }
     return 1;
@@ -81,14 +267,24 @@ static int read_int(int fd, int *value) {
 static void child_loop(const char *name, int read_fd, int write_fd, int max_value,
                        volatile sig_atomic_t *turn_flag, pid_t parent_pid, int notify_sig) {
     (void)max_value;
-    while (!stop_flag) {
-        wait_for_flag(turn_flag);
-        if (stop_flag) {
+    static char ctx_buf[64];
+    snprintf(ctx_buf, sizeof(ctx_buf), "child_loop %s 等待信号", name);
+    const char *ctx = ctx_buf;
+
+    install_handler(SIGALRM, on_alarm);
+    install_handler(SIGPIPE, on_sigpipe);
+    start_timeout();
+
+    while (!stop_flag && !timeout_flag) {
+        reset_timeout();
+        wait_for_flag(turn_flag, ctx);
+        if (stop_flag || timeout_flag) {
             break;
         }
         *turn_flag = 0;
 
         int value;
+        reset_timeout();
         if (!read_int(read_fd, &value)) {
             break;
         }
@@ -97,9 +293,17 @@ static void child_loop(const char *name, int read_fd, int write_fd, int max_valu
         fprintf(stdout, "[%s] 接收并+1 -> %d\n", name, value);
         fflush(stdout);
 
+        reset_timeout();
         write_int(write_fd, value);
+        if (stop_flag || timeout_flag) {
+            break;
+        }
+
+        reset_timeout();
         kill(parent_pid, notify_sig);
     }
+
+    stop_timeout();
 }
 
 int main(void) {
@@ -110,6 +314,7 @@ int main(void) {
         fprintf(stderr, "输入无效，需要整数。\n");
         return EXIT_FAILURE;
     }
+    global_max_value = max_value;
 
     int pipefd[2];
     if (pipe(pipefd) == -1) {
@@ -120,6 +325,8 @@ int main(void) {
     install_handler(SIGUSR1, on_parent_from_c1);
     install_handler(SIGUSR2, on_parent_from_c2);
     install_handler(SIGTERM, on_stop);
+    install_handler(SIGALRM, on_alarm);
+    install_handler(SIGPIPE, on_sigpipe);
 
     pid_t child1 = fork();
     if (child1 < 0) {
@@ -130,13 +337,13 @@ int main(void) {
     if (child1 == 0) {
         install_handler(SIGUSR1, on_child1_turn);
         install_handler(SIGTERM, on_stop);
-        /* 通知父进程：子进程1已完成初始化，可开始同步 */
         kill(getppid(), SIGUSR1);
         child_loop("子进程 1", pipefd[0], pipefd[1], max_value, &child1_turn, getppid(), SIGUSR1);
         close(pipefd[0]);
         close(pipefd[1]);
-        _exit(EXIT_SUCCESS);
+        _exit(block_type != BLOCK_NONE ? EXIT_FAILURE : EXIT_SUCCESS);
     }
+    global_child1 = child1;
 
     pid_t child2 = fork();
     if (child2 < 0) {
@@ -149,44 +356,64 @@ int main(void) {
     if (child2 == 0) {
         install_handler(SIGUSR2, on_child2_turn);
         install_handler(SIGTERM, on_stop);
-        /* 通知父进程：子进程2已完成初始化，可开始同步 */
         kill(getppid(), SIGUSR2);
         child_loop("子进程 2", pipefd[0], pipefd[1], max_value, &child2_turn, getppid(), SIGUSR2);
         close(pipefd[0]);
         close(pipefd[1]);
-        _exit(EXIT_SUCCESS);
+        _exit(block_type != BLOCK_NONE ? EXIT_FAILURE : EXIT_SUCCESS);
     }
+    global_child2 = child2;
 
-    /* 等待两个子进程就绪，避免首轮信号竞态 */
-    wait_for_flag(&parent_from_c1);
+    start_timeout();
+
+    reset_timeout();
+    wait_for_flag(&parent_from_c1, "main: 等待子进程1就绪");
+    if (stop_flag || timeout_flag) {
+        goto handle_block;
+    }
     parent_from_c1 = 0;
-    wait_for_flag(&parent_from_c2);
+
+    reset_timeout();
+    wait_for_flag(&parent_from_c2, "main: 等待子进程2就绪");
+    if (stop_flag || timeout_flag) {
+        goto handle_block;
+    }
     parent_from_c2 = 0;
 
     int value = 0;
     fprintf(stdout, "[父进程] 初始值 0，向[子进程 1] 开球\n");
     fflush(stdout);
+
+    reset_timeout();
     write_int(pipefd[1], value);
+    if (stop_flag) {
+        goto handle_block;
+    }
     kill(child1, SIGUSR1);
 
     int expect_child = 1;
     int running = 1;
-    while (running && !stop_flag) {
+    while (running && !stop_flag && !timeout_flag) {
+        global_expect_child = expect_child;
+
+        reset_timeout();
         if (expect_child == 1) {
-            wait_for_flag(&parent_from_c1);
+            wait_for_flag(&parent_from_c1, "main: 等待子进程1信号");
             parent_from_c1 = 0;
         } else {
-            wait_for_flag(&parent_from_c2);
+            wait_for_flag(&parent_from_c2, "main: 等待子进程2信号");
             parent_from_c2 = 0;
         }
 
-        if (stop_flag) {
-            break;
+        if (stop_flag || timeout_flag) {
+            goto handle_block;
         }
 
+        reset_timeout();
         if (!read_int(pipefd[0], &value)) {
-            break;
+            goto handle_block;
         }
+        global_last_value = value;
 
         if (value > max_value) {
             running = 0;
@@ -196,13 +423,20 @@ int main(void) {
         value += 1;
         fprintf(stdout, "[父进程] 接收并+1 -> %d\n", value);
         fflush(stdout);
+        global_last_value = value;
 
         if (value > max_value) {
             running = 0;
             break;
         }
 
+        reset_timeout();
         write_int(pipefd[1], value);
+        if (stop_flag) {
+            goto handle_block;
+        }
+        global_last_value = value;
+
         if (expect_child == 1) {
             kill(child2, SIGUSR2);
             expect_child = 2;
@@ -210,6 +444,20 @@ int main(void) {
             kill(child1, SIGUSR1);
             expect_child = 1;
         }
+    }
+
+handle_block:
+    stop_timeout();
+
+    if (block_type != BLOCK_NONE) {
+        fprintf(stderr, "\n[警告] 检测到管道堵塞，正在清理子进程...\n");
+        cleanup_children();
+        print_reproduce_params();
+
+        close(pipefd[0]);
+        close(pipefd[1]);
+
+        return EXIT_FAILURE;
     }
 
     kill(child1, SIGTERM);

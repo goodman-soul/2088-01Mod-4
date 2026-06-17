@@ -95,7 +95,7 @@ static void install_handler(int signo, void (*handler)(int)) {
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = handler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESTART;
+    sa.sa_flags = 0;
     if (sigaction(signo, &sa, NULL) == -1) {
         perror("sigaction");
         exit(EXIT_FAILURE);
@@ -130,28 +130,89 @@ static void stop_timeout(void) {
     }
 }
 
+#define CLEANUP_TIMEOUT_MS 2000
+#define WAIT_INTERVAL_MS 10
+
+static int waitpid_with_timeout(pid_t pid, int timeout_ms) {
+    if (pid <= 0) {
+        return 0;
+    }
+    int status;
+    pid_t ret;
+    int elapsed = 0;
+    while (elapsed < timeout_ms) {
+        ret = waitpid(pid, &status, WNOHANG);
+        if (ret == pid) {
+            return 1;
+        }
+        if (ret == -1) {
+            if (errno == ECHILD) {
+                return 1;
+            }
+            return -1;
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = WAIT_INTERVAL_MS * 1000000L;
+        nanosleep(&ts, NULL);
+        elapsed += WAIT_INTERVAL_MS;
+    }
+    kill(pid, SIGKILL);
+    elapsed = 0;
+    while (elapsed < 500) {
+        ret = waitpid(pid, &status, WNOHANG);
+        if (ret == pid || (ret == -1 && errno == ECHILD)) {
+            return 1;
+        }
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = WAIT_INTERVAL_MS * 1000000L;
+        nanosleep(&ts, NULL);
+        elapsed += WAIT_INTERVAL_MS;
+    }
+    return -1;
+}
+
 static void cleanup_children(void) {
     stop_timeout();
+    fprintf(stderr, "[清理] 正在终止子进程...\n");
+    fflush(stderr);
+
     if (global_child1 > 0) {
         kill(global_child1, SIGTERM);
     }
     if (global_child2 > 0) {
         kill(global_child2, SIGTERM);
     }
+
     if (global_child1 > 0) {
-        waitpid(global_child1, NULL, 0);
+        int ret = waitpid_with_timeout(global_child1, CLEANUP_TIMEOUT_MS);
+        if (ret == -1) {
+            fprintf(stderr, "[清理] 警告: 子进程1 (PID %d) 清理超时\n", global_child1);
+        } else {
+            fprintf(stderr, "[清理] 子进程1 (PID %d) 已清理\n", global_child1);
+        }
+        fflush(stderr);
     }
     if (global_child2 > 0) {
-        waitpid(global_child2, NULL, 0);
+        int ret = waitpid_with_timeout(global_child2, CLEANUP_TIMEOUT_MS);
+        if (ret == -1) {
+            fprintf(stderr, "[清理] 警告: 子进程2 (PID %d) 清理超时\n", global_child2);
+        } else {
+            fprintf(stderr, "[清理] 子进程2 (PID %d) 已清理\n", global_child2);
+        }
+        fflush(stderr);
     }
+    fprintf(stderr, "[清理] 子进程清理完成\n");
+    fflush(stderr);
 }
 
 static const char *block_type_name(block_type_t type) {
     switch (type) {
-        case BLOCK_READ_TIMEOUT:    return "读端超时(无数据)";
-        case BLOCK_WRITE_NO_READER: return "写端无读者(SIGPIPE)";
-        case BLOCK_FD_CLOSED:       return "文件描述符提前关闭";
-        case BLOCK_SIGNAL_TIMEOUT:  return "信号等待超时";
+        case BLOCK_READ_TIMEOUT:    return "读阻塞(无数据超时)";
+        case BLOCK_WRITE_NO_READER: return "写阻塞(无读者SIGPIPE)";
+        case BLOCK_FD_CLOSED:       return "管道关闭(FD已关闭)";
+        case BLOCK_SIGNAL_TIMEOUT:  return "信号超时(无响应)";
         default:                    return "未知堵塞";
     }
 }
@@ -231,7 +292,20 @@ static int read_int(int fd, int *value) {
         return 0;
     }
     set_context("read_int: 读取管道");
-    ssize_t n = read(fd, value, sizeof(*value));
+    ssize_t n;
+    while (1) {
+        n = read(fd, value, sizeof(*value));
+        if (n != -1 || errno != EINTR) {
+            break;
+        }
+        if (timeout_flag || stop_flag) {
+            block_type = BLOCK_READ_TIMEOUT;
+            block_fd = fd;
+            block_context = "read_int: 读阻塞超时(无数据)";
+            stop_flag = 1;
+            return 0;
+        }
+    }
     if (n == 0) {
         block_type = BLOCK_FD_CLOSED;
         block_fd = fd;
@@ -247,10 +321,10 @@ static int read_int(int fd, int *value) {
             stop_flag = 1;
             return 0;
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || timeout_flag) {
             block_type = BLOCK_READ_TIMEOUT;
             block_fd = fd;
-            block_context = "read_int: 读超时";
+            block_context = "read_int: 读阻塞超时(无数据)";
             stop_flag = 1;
             return 0;
         }
